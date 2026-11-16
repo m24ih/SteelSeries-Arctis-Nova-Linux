@@ -92,63 +92,79 @@ pub fn enrich_gui_command(cmd: &mut std::process::Command) {
         }
     }
 
-    // 4. XDG_CURRENT_DESKTOP fallback
-    if std::env::var_os("XDG_CURRENT_DESKTOP").is_none() {
-        let desktop = if std::path::Path::new("/usr/bin/plasmashell").exists()
-            || std::path::Path::new("/usr/bin/kwin_wayland").exists()
-        {
-            "KDE"
-        } else if std::path::Path::new("/usr/bin/gnome-shell").exists() {
-            "GNOME"
-        } else {
-            "X-Generic"
-        };
-        cmd.env("XDG_CURRENT_DESKTOP", desktop);
-    }
+    // Note: Intentionally do NOT synthesize XDG_CURRENT_DESKTOP when unset.
+    // Injecting XDG_CURRENT_DESKTOP=KDE without KDE_SESSION_VERSION forces
+    // xdg-open into its legacy KDE 3 kfmclient path, whereas leaving it unset
+    // lets xdg-open use open_generic (gio / xdg-mime) across all desktops.
 }
 
 /// Spawns default browser to open the given URL with desktop environment awareness and fallbacks.
 pub fn open_browser(url: &str) {
     info!("Opening web browser at: {}", url);
+    let url = url.to_string();
 
-    // List of candidates to try in priority order:
-    // 1. Standard freedesktop xdg-open
-    // 2. GIO open (handles desktop portals & DBus)
-    // 3. KDE-specific launchers
-    // 4. Direct browser binaries in PATH
-    let candidates: [(&str, &[&str]); 11] = [
-        ("xdg-open", &[url]),
-        ("gio", &["open", url]),
-        ("kioclient5", &["exec", url]),
-        ("kde-open5", &[url]),
-        ("vivaldi-stable", &[url]),
-        ("vivaldi", &[url]),
-        ("google-chrome-stable", &[url]),
-        ("google-chrome", &[url]),
-        ("chromium", &[url]),
-        ("firefox", &[url]),
-        ("brave", &[url]),
-    ];
+    std::thread::spawn(move || {
+        // Short-lived desktop launchers whose exit code we can verify:
+        let launchers: [(&str, &[&str]); 5] = [
+            ("xdg-open", &[&url]),
+            ("gio", &["open", &url]),
+            ("kde-open", &[&url]),
+            ("kioclient5", &["exec", &url]),
+            ("kde-open5", &[&url]),
+        ];
 
-    for (binary, args) in candidates {
-        let mut cmd = std::process::Command::new(binary);
-        for arg in args {
-            cmd.arg(arg);
-        }
-        enrich_gui_command(&mut cmd);
+        for (binary, args) in launchers {
+            let mut cmd = std::process::Command::new(binary);
+            cmd.args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null());
+            enrich_gui_command(&mut cmd);
 
-        match cmd.spawn() {
-            Ok(_) => {
-                debug!("Successfully spawned {} to open {}", binary, url);
-                return;
-            }
-            Err(e) => {
-                debug!("Candidate '{}' could not be launched: {}", binary, e);
+            match cmd.status() {
+                Ok(status) if status.success() => {
+                    debug!("Successfully opened {} via {}", url, binary);
+                    return;
+                }
+                Ok(status) => {
+                    debug!("Launcher '{}' exited with status {} for {}", binary, status, url);
+                }
+                Err(e) => {
+                    debug!("Launcher '{}' could not be executed: {}", binary, e);
+                }
             }
         }
-    }
 
-    warn!("Failed to launch any browser candidate for {}", url);
+        // Direct browser binary fallbacks (stay running, so spawn without waiting):
+        let browsers = [
+            "vivaldi-stable",
+            "vivaldi",
+            "google-chrome-stable",
+            "google-chrome",
+            "chromium",
+            "firefox",
+            "brave",
+        ];
+
+        for binary in browsers {
+            let mut cmd = std::process::Command::new(binary);
+            cmd.arg(&url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null());
+            enrich_gui_command(&mut cmd);
+
+            match cmd.spawn() {
+                Ok(_) => {
+                    debug!("Successfully spawned {} to open {}", binary, url);
+                    return;
+                }
+                Err(e) => {
+                    debug!("Browser '{}' could not be launched: {}", binary, e);
+                }
+            }
+        }
+
+        warn!("Failed to launch any browser candidate for {}", url);
+    });
 }
 
 /// Helper to set an ARGB32 pixel on the 32x32 buffer.
