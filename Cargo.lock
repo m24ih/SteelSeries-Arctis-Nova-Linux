@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "arctis_chatmix"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "ctrlc",
