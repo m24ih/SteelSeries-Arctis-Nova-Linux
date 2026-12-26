@@ -1,8 +1,9 @@
 use crate::audio::{
-    apply_saved_routing_rules, choose_fallback_sink, create_virtual_sink, destroy_virtual_sinks,
-    find_arctis_sink, get_default_sink, is_arctis_sink_name, is_physical_arctis_sink_name,
-    link_sink_to_device, list_sinks, move_all_inputs_to, move_inputs_from_arctis_to,
-    move_inputs_from_sink_to, set_default_sink, set_sink_volume,
+    any_virtual_sink_exists, apply_saved_routing_rules, choose_fallback_sink, create_virtual_sink,
+    destroy_virtual_sinks, find_arctis_sink, get_default_sink, is_arctis_sink_name,
+    is_physical_arctis_sink_name, link_sink_to_device, list_sinks, move_all_inputs_to,
+    move_inputs_from_arctis_to, move_inputs_from_sink_to, set_default_sink, set_sink_volume,
+    virtual_sinks_exist, wait_for_virtual_sinks_state, yield_new_arctis_streams_to,
 };
 use crate::config::{AppConfig, ConfigManager};
 use crate::device::{
@@ -27,8 +28,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 const MAX_CONSECUTIVE_USB_ERRORS: u32 = 5;
-const RELINK_RETRIES: usize = 10;
-const RELINK_RETRY_DELAY: Duration = Duration::from_millis(300);
+const VIRTUAL_SINK_LINK_RETRIES: usize = 5;
+const VIRTUAL_SINK_LINK_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Tracks the last successfully applied volume per virtual sink so that turning the
 /// ChatMix wheel only spawns `pactl` for the channel whose volume actually changed
@@ -61,12 +62,16 @@ impl VolumeState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RoutingAction {
     None,
+    /// Startup observed Nova 7 already `Connected`; create virtual sinks without hijacking external default.
+    EnsureVirtualSinksOnly,
+    /// Startup observed Nova 7 `Disconnected`; remove any leftover virtual sinks.
+    TeardownVirtualSinksOnly,
     /// An external sink (e.g. Bluetooth TWS) is now default; move any pinned Arctis streams to it.
     YieldArctisInputsTo(String),
-    /// Nova 7 wireless transitioned into `Connected`; claim default sink and move active streams.
+    /// Nova 7 wireless transitioned into `Connected`; create virtual sinks, claim default, and move active streams.
     ClaimForArctis,
-    /// Nova 7 wireless transitioned into `Disconnected` while Arctis was default; release to fallback.
-    ReleaseFromArctis,
+    /// Nova 7 wireless transitioned into `Disconnected`; optionally restore fallback default and destroy virtual sinks.
+    ReleaseAndTeardownArctis { restore_default: bool },
 }
 
 /// Pure state machine tracking default sink and 2.4GHz wireless state transitions so that
@@ -113,6 +118,9 @@ impl AudioRoutingTracker {
         self.last_wireless_state = Some(wireless);
 
         if wireless == WirelessState::Connected {
+            if previous.is_none() {
+                return RoutingAction::EnsureVirtualSinksOnly;
+            }
             let powered_on = matches!(
                 previous,
                 Some(
@@ -129,14 +137,16 @@ impl AudioRoutingTracker {
                 }
                 return RoutingAction::ClaimForArctis;
             }
-        } else if wireless == WirelessState::Disconnected && previous == Some(WirelessState::Connected)
-        {
-            let arctis_is_default = current_default
-                .or(self.last_default_sink.as_deref())
-                .map(is_arctis_sink_name)
-                .unwrap_or(false);
-            if arctis_is_default {
-                return RoutingAction::ReleaseFromArctis;
+        } else if wireless == WirelessState::Disconnected {
+            if previous.is_none() {
+                return RoutingAction::TeardownVirtualSinksOnly;
+            }
+            if previous == Some(WirelessState::Connected) {
+                let restore_default = current_default
+                    .or(self.last_default_sink.as_deref())
+                    .map(is_arctis_sink_name)
+                    .unwrap_or(false);
+                return RoutingAction::ReleaseAndTeardownArctis { restore_default };
             }
         }
 
@@ -432,53 +442,75 @@ impl ArctisController {
         })
     }
 
-    fn setup_virtual_sinks(&self) -> Result<()> {
-        if self.sinks_created.load(Ordering::SeqCst) {
-            info!("Virtual sinks already exist, skipping creation");
+    fn find_arctis_sink_with_retry(&self) -> Result<String> {
+        for attempt in 1..=10 {
+            if !self.running.load(Ordering::SeqCst) {
+                anyhow::bail!("Shutdown in progress");
+            }
+            if let Ok(sink) = find_arctis_sink() {
+                return Ok(sink);
+            }
+            debug!("Waiting for physical Arctis sink (attempt {}/10)...", attempt);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        find_arctis_sink().context("Arctis Nova 7 device not found in audio system")
+    }
+
+    fn ensure_virtual_sinks_active(&self) -> Result<()> {
+        let arctis_sink = self.find_arctis_sink_with_retry()?;
+
+        if self.sinks_created.load(Ordering::SeqCst) && virtual_sinks_exist() {
+            let _ = link_sink_to_device(GAME_SINK_NAME, &arctis_sink);
+            let _ = link_sink_to_device(CHAT_SINK_NAME, &arctis_sink);
             return Ok(());
         }
 
-        let arctis_sink =
-            find_arctis_sink().context("Arctis Nova 7 device not found in audio system")?;
         info!("Found Physical Sink: {}", arctis_sink);
-
-        info!("Cleaning up old virtual sinks (if any)...");
         destroy_virtual_sinks();
-
-        std::thread::sleep(Duration::from_millis(500));
+        let _ = wait_for_virtual_sinks_state(false, Duration::from_millis(500));
 
         info!("Creating virtual sinks for Arctis Nova 7...");
         create_virtual_sink(GAME_SINK_NAME, GAME_SINK_DESC).context("Failed to create Game sink")?;
         create_virtual_sink(CHAT_SINK_NAME, CHAT_SINK_DESC).context("Failed to create Chat sink")?;
 
-        std::thread::sleep(Duration::from_millis(1000));
+        if !wait_for_virtual_sinks_state(true, Duration::from_millis(1500)) {
+            warn!("Timed out waiting for virtual sinks to appear in PipeWire");
+        }
+        std::thread::sleep(Duration::from_millis(50));
 
-        info!("Linking virtual sinks to headset...");
-        link_sink_to_device(GAME_SINK_NAME, &arctis_sink)?;
-        link_sink_to_device(CHAT_SINK_NAME, &arctis_sink)?;
-
-        match get_default_sink() {
-            Ok(current) if is_physical_arctis_sink_name(&current) => {
-                info!("Upgrading physical Arctis default sink to {}...", GAME_SINK_NAME);
-                if let Err(e) = set_default_sink(GAME_SINK_NAME) {
-                    warn!("Failed to set {} as default sink: {}", GAME_SINK_NAME, e);
+        info!("Linking virtual sinks to '{}'...", arctis_sink);
+        let mut last_err = None;
+        for _ in 0..VIRTUAL_SINK_LINK_RETRIES {
+            match (
+                link_sink_to_device(GAME_SINK_NAME, &arctis_sink),
+                link_sink_to_device(CHAT_SINK_NAME, &arctis_sink),
+            ) {
+                (Ok(()), Ok(())) => {
+                    last_err = None;
+                    break;
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    last_err = Some(e);
+                    std::thread::sleep(VIRTUAL_SINK_LINK_RETRY_DELAY);
                 }
             }
-            Ok(current) => {
-                info!(
-                    "Keeping current default sink '{}' (not hijacking external audio)",
-                    current
-                );
-            }
-            Err(e) => {
-                debug!("Could not query default sink during setup: {}", e);
-            }
+        }
+        if let Some(e) = last_err {
+            return Err(e);
         }
 
         self.sinks_created.store(true, Ordering::SeqCst);
-        info!("Setup complete! Virtual sinks are ready.");
+        info!("Virtual sinks are ready.");
 
         Ok(())
+    }
+
+    fn teardown_virtual_sinks(&self) {
+        let had_sinks = self.sinks_created.swap(false, Ordering::SeqCst) || any_virtual_sink_exists();
+        if had_sinks {
+            destroy_virtual_sinks();
+            info!("Virtual sinks destroyed (Arctis Nova 7 wireless disconnected)");
+        }
     }
 
     pub(crate) fn start(&self) -> Result<()> {
@@ -513,32 +545,17 @@ impl ArctisController {
             }
         }
 
-        // 1. Attempt to create virtual audio sinks
-        loop {
-            if !self.running.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-
-            // Drain any incoming API commands while waiting for PipeWire sink
-            self.worker.drain_commands::<rusb::Context>(None);
-
-            info!("Waiting for Arctis Nova 7 audio device...");
-            match self.setup_virtual_sinks() {
-                Ok(_) => break,
-                Err(e) => {
-                    warn!("Audio setup failed: {}. Retrying in 3 seconds...", e);
-                    for _ in 0..15 {
-                        if !self.running.load(Ordering::SeqCst) {
-                            return Ok(());
-                        }
-                        self.worker.drain_commands::<rusb::Context>(None);
-                        std::thread::sleep(Duration::from_millis(200));
-                    }
-                }
+        // 1. Clean up any orphaned virtual sinks from a previous unclean shutdown when external default is active
+        if any_virtual_sink_exists() {
+            let external_default = get_default_sink()
+                .map(|d| !is_arctis_sink_name(&d))
+                .unwrap_or(true);
+            if external_default {
+                destroy_virtual_sinks();
             }
         }
 
-        // 2. Start USB connection and ChatMix + Telemetry read loop
+        // 2. Start USB connection and ChatMix + Telemetry read loop (virtual sinks follow wireless state)
         loop {
             if !self.running.load(Ordering::SeqCst) {
                 break;
@@ -632,34 +649,6 @@ impl ArctisController {
                     }
                     self.worker_handle.broadcast_state("connected");
 
-                    // Re-link virtual sinks after device reconnect
-                    if let Err(e) = self.relink_virtual_sinks_with_retry() {
-                        warn!("Failed to relink virtual sinks after reconnect: {}", e);
-                    }
-
-                    // Only migrate streams from the physical Arctis sink if Arctis is currently the default sink
-                    if let Ok(current_default) = get_default_sink() {
-                        if is_arctis_sink_name(&current_default) {
-                            if let Ok(arctis_sink) = find_arctis_sink() {
-                                match move_inputs_from_sink_to(&arctis_sink, GAME_SINK_NAME) {
-                                    Ok(moved) if moved > 0 => {
-                                        info!(
-                                            "Moved {} physical Arctis stream(s) to {}",
-                                            moved, GAME_SINK_NAME
-                                        );
-                                    }
-                                    Ok(_) => {}
-                                    Err(e) => warn!("Failed to move physical Arctis inputs: {}", e),
-                                }
-                            }
-                        } else {
-                            info!(
-                                "External default sink '{}' is active; skipping stream takeover",
-                                current_default
-                            );
-                        }
-                    }
-
                     // Register Qualcomm GAIA v3 event notifications (0x4001) for live hardware sync
                     for &sync_opcode in &[0x37, 0x39, 0x3A, 0xA3, 0xAE, 0xB2, 0xB3, 0xA6] {
                         let reg = build_gaia_notification_register_report(sync_opcode);
@@ -694,6 +683,19 @@ impl ArctisController {
                         st.touch();
                     }
                     self.worker_handle.broadcast_state("disconnected");
+
+                    // Release default sink if Arctis was active and tear down virtual sinks
+                    if get_default_sink()
+                        .map(|d| is_arctis_sink_name(&d))
+                        .unwrap_or(false)
+                    {
+                        let sinks = list_sinks().unwrap_or_default();
+                        if let Some(fallback) = choose_fallback_sink(&sinks, &self.original_default_sink) {
+                            let _ = set_default_sink(&fallback);
+                            let _ = move_inputs_from_arctis_to(&fallback);
+                        }
+                    }
+                    self.teardown_virtual_sinks();
 
                     // Release the interface (optional, errors here are non-fatal)
                     let _ = handle.release_interface(interface_num);
@@ -739,6 +741,8 @@ impl ArctisController {
         let mut last_routing_poll = Instant::now() - Duration::from_secs(1);
         let mut auto_routed_streams: std::collections::HashMap<u32, String> =
             std::collections::HashMap::new();
+        let mut observed_external_streams: std::collections::HashSet<u32> =
+            std::collections::HashSet::new();
 
         if let Ok(Some(event)) = crate::usb::hidapi_request_status() {
             let changed = telemetry.apply_event(&event);
@@ -747,6 +751,8 @@ impl ArctisController {
                 &telemetry,
                 &mut routing_tracker,
                 &mut auto_routed_streams,
+                &mut observed_external_streams,
+                &mut volume_state,
             );
             let event_name = match event {
                 TelemetryEvent::ChatMix { .. } => "chatmix",
@@ -770,23 +776,45 @@ impl ArctisController {
                     let action = routing_tracker.on_default_sink_observed(def);
                     self.execute_routing_action(
                         action,
+                        &telemetry,
                         &mut routing_tracker,
                         &mut auto_routed_streams,
+                        &mut observed_external_streams,
+                        &mut volume_state,
                     );
+
+                    if self.sinks_created.load(Ordering::SeqCst) && !is_arctis_sink_name(def) {
+                        match yield_new_arctis_streams_to(def, &mut observed_external_streams) {
+                            Ok(moved) if moved > 0 => {
+                                info!(
+                                    "Yielded {} newly routed Arctis stream(s) to external default '{}'",
+                                    moved, def
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => debug!("Could not check new Arctis streams: {}", e),
+                        }
+                    } else if is_arctis_sink_name(def) {
+                        observed_external_streams.clear();
+                    }
                 }
 
-                if let Ok(st) = self.worker_handle.state.read() {
-                    if !st.config.app_routing.is_empty() {
-                        let rules = st.config.app_routing.clone();
-                        drop(st);
-                        let _ = apply_saved_routing_rules(
-                            &rules,
-                            &mut auto_routed_streams,
-                            current_default.as_deref(),
-                        );
-                    } else {
-                        auto_routed_streams.clear();
+                if self.sinks_created.load(Ordering::SeqCst) {
+                    if let Ok(st) = self.worker_handle.state.read() {
+                        if !st.config.app_routing.is_empty() {
+                            let rules = st.config.app_routing.clone();
+                            drop(st);
+                            let _ = apply_saved_routing_rules(
+                                &rules,
+                                &mut auto_routed_streams,
+                                current_default.as_deref(),
+                            );
+                        } else {
+                            auto_routed_streams.clear();
+                        }
                     }
+                } else {
+                    auto_routed_streams.clear();
                 }
                 last_routing_poll = Instant::now();
             }
@@ -808,6 +836,8 @@ impl ArctisController {
                         &telemetry,
                         &mut routing_tracker,
                         &mut auto_routed_streams,
+                        &mut observed_external_streams,
+                        &mut volume_state,
                     );
                     let event_name = match event {
                         TelemetryEvent::ChatMix { .. } => "chatmix",
@@ -842,13 +872,15 @@ impl ArctisController {
                     let slice = &buf[..len];
 
                     if let Some((game_vol, chat_vol)) = parse_chatmix_report(slice) {
-                        if volume_state.should_apply_game(game_vol) {
-                            let game_ok = set_sink_volume(GAME_SINK_NAME, game_vol);
-                            volume_state.record_game(game_vol, game_ok);
-                        }
-                        if volume_state.should_apply_chat(chat_vol) {
-                            let chat_ok = set_sink_volume(CHAT_SINK_NAME, chat_vol);
-                            volume_state.record_chat(chat_vol, chat_ok);
+                        if self.sinks_created.load(Ordering::SeqCst) {
+                            if volume_state.should_apply_game(game_vol) {
+                                let game_ok = set_sink_volume(GAME_SINK_NAME, game_vol);
+                                volume_state.record_game(game_vol, game_ok);
+                            }
+                            if volume_state.should_apply_chat(chat_vol) {
+                                let chat_ok = set_sink_volume(CHAT_SINK_NAME, chat_vol);
+                                volume_state.record_chat(chat_vol, chat_ok);
+                            }
                         }
                         telemetry.game_volume = Some(game_vol);
                         telemetry.chat_volume = Some(chat_vol);
@@ -866,16 +898,18 @@ impl ArctisController {
                                 self.handle_eq_preset_name_sync(target_ch, name);
                             }
                             TelemetryEvent::GeneralSettings(report) => {
-                                if let (Some(game_vol), Some(chat_vol)) =
-                                    (report.game_volume, report.chat_volume)
-                                {
-                                    if volume_state.should_apply_game(game_vol) {
-                                        let game_ok = set_sink_volume(GAME_SINK_NAME, game_vol);
-                                        volume_state.record_game(game_vol, game_ok);
-                                    }
-                                    if volume_state.should_apply_chat(chat_vol) {
-                                        let chat_ok = set_sink_volume(CHAT_SINK_NAME, chat_vol);
-                                        volume_state.record_chat(chat_vol, chat_ok);
+                                if self.sinks_created.load(Ordering::SeqCst) {
+                                    if let (Some(game_vol), Some(chat_vol)) =
+                                        (report.game_volume, report.chat_volume)
+                                    {
+                                        if volume_state.should_apply_game(game_vol) {
+                                            let game_ok = set_sink_volume(GAME_SINK_NAME, game_vol);
+                                            volume_state.record_game(game_vol, game_ok);
+                                        }
+                                        if volume_state.should_apply_chat(chat_vol) {
+                                            let chat_ok = set_sink_volume(CHAT_SINK_NAME, chat_vol);
+                                            volume_state.record_chat(chat_vol, chat_ok);
+                                        }
                                     }
                                 }
                                 let changed = telemetry.apply_event(&event);
@@ -884,6 +918,8 @@ impl ArctisController {
                                     &telemetry,
                                     &mut routing_tracker,
                                     &mut auto_routed_streams,
+                                    &mut observed_external_streams,
+                                    &mut volume_state,
                                 );
                                 if changed {
                                     info!("Headset General Settings: {}", telemetry.summary_line());
@@ -892,16 +928,18 @@ impl ArctisController {
                                 self.sync_telemetry_to_shared_state(&telemetry, "telemetry");
                             }
                             TelemetryEvent::GeneralStatus(report) => {
-                                if let (Some(game_vol), Some(chat_vol)) =
-                                    (report.game_volume, report.chat_volume)
-                                {
-                                    if volume_state.should_apply_game(game_vol) {
-                                        let game_ok = set_sink_volume(GAME_SINK_NAME, game_vol);
-                                        volume_state.record_game(game_vol, game_ok);
-                                    }
-                                    if volume_state.should_apply_chat(chat_vol) {
-                                        let chat_ok = set_sink_volume(CHAT_SINK_NAME, chat_vol);
-                                        volume_state.record_chat(chat_vol, chat_ok);
+                                if self.sinks_created.load(Ordering::SeqCst) {
+                                    if let (Some(game_vol), Some(chat_vol)) =
+                                        (report.game_volume, report.chat_volume)
+                                    {
+                                        if volume_state.should_apply_game(game_vol) {
+                                            let game_ok = set_sink_volume(GAME_SINK_NAME, game_vol);
+                                            volume_state.record_game(game_vol, game_ok);
+                                        }
+                                        if volume_state.should_apply_chat(chat_vol) {
+                                            let chat_ok = set_sink_volume(CHAT_SINK_NAME, chat_vol);
+                                            volume_state.record_chat(chat_vol, chat_ok);
+                                        }
                                     }
                                 }
                                 let changed = telemetry.apply_event(&event);
@@ -910,6 +948,8 @@ impl ArctisController {
                                     &telemetry,
                                     &mut routing_tracker,
                                     &mut auto_routed_streams,
+                                    &mut observed_external_streams,
+                                    &mut volume_state,
                                 );
                                 if changed {
                                     info!("Headset Telemetry: {}", telemetry.summary_line());
@@ -930,6 +970,8 @@ impl ArctisController {
                                     &telemetry,
                                     &mut routing_tracker,
                                     &mut auto_routed_streams,
+                                    &mut observed_external_streams,
+                                    &mut volume_state,
                                 );
                                 if changed {
                                     info!("Headset Hardware Sync: {:?}", event);
@@ -1071,46 +1113,20 @@ impl ArctisController {
         self.worker_handle.broadcast_state("telemetry");
     }
 
-    fn relink_virtual_sinks_with_retry(&self) -> Result<()> {
-        for attempt in 1..=RELINK_RETRIES {
-            if !self.running.load(Ordering::SeqCst) {
-                anyhow::bail!("Shutdown in progress");
-            }
-
-            match find_arctis_sink() {
-                Ok(arctis_sink) => {
-                    info!("Relinking virtual sinks to '{}'", arctis_sink);
-                    // Log warnings but don't abort the flow
-                    if let Err(e) = link_sink_to_device(GAME_SINK_NAME, &arctis_sink) {
-                        warn!("Link warning (Game): {}", e);
-                    }
-                    if let Err(e) = link_sink_to_device(CHAT_SINK_NAME, &arctis_sink) {
-                        warn!("Link warning (Chat): {}", e);
-                    }
-
-                    // Upgrade physical Arctis default sink to Arctis_Game, but do not hijack external sinks
-                    if let Ok(current) = get_default_sink() {
-                        if is_physical_arctis_sink_name(&current) {
-                            if let Err(e) = set_default_sink(GAME_SINK_NAME) {
-                                warn!("Failed to set {} as default sink: {}", GAME_SINK_NAME, e);
-                            }
-                        }
-                    }
-
-                    std::thread::sleep(RELINK_RETRY_DELAY);
-                    return Ok(());
-                }
-                Err(e) => {
-                    debug!(
-                        "Retry {}/{}: Could not find sink: {}",
-                        attempt, RELINK_RETRIES, e
-                    );
-                    std::thread::sleep(RELINK_RETRY_DELAY);
-                    continue;
-                }
-            }
+    fn apply_cached_chatmix_volumes(
+        &self,
+        telemetry: &HeadsetTelemetry,
+        volume_state: &mut VolumeState,
+    ) {
+        *volume_state = VolumeState::default();
+        if let Some(game_vol) = telemetry.game_volume {
+            let ok = set_sink_volume(GAME_SINK_NAME, game_vol);
+            volume_state.record_game(game_vol, ok);
         }
-        anyhow::bail!("Failed to locate Arctis sink after retries");
+        if let Some(chat_vol) = telemetry.chat_volume {
+            let ok = set_sink_volume(CHAT_SINK_NAME, chat_vol);
+            volume_state.record_chat(chat_vol, ok);
+        }
     }
 
     fn handle_wireless_routing_transition(
@@ -1118,6 +1134,8 @@ impl ArctisController {
         telemetry: &HeadsetTelemetry,
         routing_tracker: &mut AudioRoutingTracker,
         auto_routed_streams: &mut std::collections::HashMap<u32, String>,
+        observed_external_streams: &mut std::collections::HashSet<u32>,
+        volume_state: &mut VolumeState,
     ) {
         if routing_tracker.last_wireless_state == Some(telemetry.wireless) {
             return;
@@ -1125,17 +1143,72 @@ impl ArctisController {
         let current_default = get_default_sink().ok();
         let action = routing_tracker
             .on_wireless_state_observed(telemetry.wireless, current_default.as_deref());
-        self.execute_routing_action(action, routing_tracker, auto_routed_streams);
+        self.execute_routing_action(
+            action,
+            telemetry,
+            routing_tracker,
+            auto_routed_streams,
+            observed_external_streams,
+            volume_state,
+        );
     }
 
     fn execute_routing_action(
         &self,
         action: RoutingAction,
+        telemetry: &HeadsetTelemetry,
         routing_tracker: &mut AudioRoutingTracker,
         auto_routed_streams: &mut std::collections::HashMap<u32, String>,
+        observed_external_streams: &mut std::collections::HashSet<u32>,
+        volume_state: &mut VolumeState,
     ) {
         match action {
             RoutingAction::None => {}
+            RoutingAction::EnsureVirtualSinksOnly => {
+                if let Err(e) = self.ensure_virtual_sinks_active() {
+                    warn!("Failed to initialize virtual sinks on startup: {}", e);
+                    return;
+                }
+                if let Ok(current) = get_default_sink() {
+                    if is_physical_arctis_sink_name(&current) {
+                        info!("Upgrading physical Arctis default sink to {}...", GAME_SINK_NAME);
+                        if let Err(e) = set_default_sink(GAME_SINK_NAME) {
+                            warn!("Failed to set {} as default sink: {}", GAME_SINK_NAME, e);
+                        } else {
+                            let _ = move_inputs_from_sink_to(&current, GAME_SINK_NAME);
+                            routing_tracker.record_switched_default(GAME_SINK_NAME);
+                        }
+                    } else {
+                        info!(
+                            "Keeping current default sink '{}' (not hijacking external audio)",
+                            current
+                        );
+                    }
+                }
+                self.apply_cached_chatmix_volumes(telemetry, volume_state);
+            }
+            RoutingAction::TeardownVirtualSinksOnly => {
+                if get_default_sink()
+                    .map(|d| is_arctis_sink_name(&d))
+                    .unwrap_or(false)
+                {
+                    let sinks = list_sinks().unwrap_or_default();
+                    let preferred = routing_tracker
+                        .last_external_sink
+                        .as_deref()
+                        .unwrap_or(&self.original_default_sink);
+                    if let Some(fallback) = choose_fallback_sink(&sinks, preferred) {
+                        let _ = set_default_sink(&fallback);
+                        let _ = move_inputs_from_arctis_to(&fallback);
+                        routing_tracker.record_switched_default(&fallback);
+                    }
+                } else if let Ok(current) = get_default_sink() {
+                    let _ = move_inputs_from_arctis_to(&current);
+                }
+                self.teardown_virtual_sinks();
+                auto_routed_streams.clear();
+                observed_external_streams.clear();
+            }
             RoutingAction::YieldArctisInputsTo(target) => {
                 match move_inputs_from_arctis_to(&target) {
                     Ok(moved) if moved > 0 => {
@@ -1148,8 +1221,13 @@ impl ArctisController {
                     Err(e) => debug!("Could not yield Arctis streams to '{}': {}", target, e),
                 }
                 auto_routed_streams.clear();
+                observed_external_streams.clear();
             }
             RoutingAction::ClaimForArctis => {
+                if let Err(e) = self.ensure_virtual_sinks_active() {
+                    warn!("Failed to create virtual sinks on power-on: {}", e);
+                    return;
+                }
                 info!("Arctis Nova 7 powered on; switching default audio to {}", GAME_SINK_NAME);
                 if let Err(e) = set_default_sink(GAME_SINK_NAME) {
                     warn!("Failed to set {} as default sink: {}", GAME_SINK_NAME, e);
@@ -1158,7 +1236,9 @@ impl ArctisController {
                     warn!("Failed to move active streams to {}: {}", GAME_SINK_NAME, e);
                 }
                 auto_routed_streams.clear();
+                observed_external_streams.clear();
                 routing_tracker.record_switched_default(GAME_SINK_NAME);
+                self.apply_cached_chatmix_volumes(telemetry, volume_state);
 
                 if let Ok(st) = self.worker_handle.state.read() {
                     if !st.config.app_routing.is_empty() {
@@ -1172,26 +1252,34 @@ impl ArctisController {
                     }
                 }
             }
-            RoutingAction::ReleaseFromArctis => {
-                let sinks = list_sinks().unwrap_or_default();
-                let preferred = routing_tracker
-                    .last_external_sink
-                    .as_deref()
-                    .unwrap_or(&self.original_default_sink);
-                if let Some(fallback) = choose_fallback_sink(&sinks, preferred) {
-                    info!(
-                        "Arctis Nova 7 powered off; releasing audio back to '{}'",
-                        fallback
-                    );
-                    if let Err(e) = set_default_sink(&fallback) {
-                        warn!("Failed to restore fallback sink '{}': {}", fallback, e);
+            RoutingAction::ReleaseAndTeardownArctis { restore_default } => {
+                if restore_default {
+                    let sinks = list_sinks().unwrap_or_default();
+                    let preferred = routing_tracker
+                        .last_external_sink
+                        .as_deref()
+                        .unwrap_or(&self.original_default_sink);
+                    if let Some(fallback) = choose_fallback_sink(&sinks, preferred) {
+                        info!(
+                            "Arctis Nova 7 powered off; releasing audio back to '{}'",
+                            fallback
+                        );
+                        if let Err(e) = set_default_sink(&fallback) {
+                            warn!("Failed to restore fallback sink '{}': {}", fallback, e);
+                        }
+                        if let Err(e) = move_inputs_from_arctis_to(&fallback) {
+                            debug!("Could not move Arctis streams to '{}': {}", fallback, e);
+                        }
+                        routing_tracker.record_switched_default(&fallback);
                     }
-                    if let Err(e) = move_inputs_from_arctis_to(&fallback) {
-                        debug!("Could not move Arctis streams to '{}': {}", fallback, e);
+                } else if let Ok(current) = get_default_sink() {
+                    if !is_arctis_sink_name(&current) {
+                        let _ = move_inputs_from_arctis_to(&current);
                     }
-                    auto_routed_streams.clear();
-                    routing_tracker.record_switched_default(&fallback);
                 }
+                self.teardown_virtual_sinks();
+                auto_routed_streams.clear();
+                observed_external_streams.clear();
             }
         }
     }
@@ -1210,11 +1298,12 @@ impl ArctisController {
                 if let Err(e) = set_default_sink(&fallback) {
                     debug!("Could not restore default sink '{}': {}", fallback, e);
                 }
+                let _ = move_inputs_from_arctis_to(&fallback);
             }
         }
 
         // Destroy virtual sink nodes
-        destroy_virtual_sinks();
+        self.teardown_virtual_sinks();
 
         info!("Arctis Nova 7 ChatMix shut down.");
     }
@@ -1293,52 +1382,58 @@ mod tests {
     }
 
     #[test]
-    fn test_routing_tracker_claims_only_on_power_on_transition_not_startup() {
+    fn test_routing_tracker_startup_and_power_on_transitions() {
         let mut tracker = AudioRoutingTracker::default();
         let tws = "bluez_output.C0_DA_5E_CF_7A_59.1";
 
-        // Initial startup observation with Connected must NOT hijack TWS
+        // Initial startup observation with Connected creates virtual sinks without hijacking TWS
         assert_eq!(
             tracker.on_wireless_state_observed(WirelessState::Connected, Some(tws)),
-            RoutingAction::None
+            RoutingAction::EnsureVirtualSinksOnly
+        );
+
+        // Initial startup observation with Disconnected tears down leftover virtual sinks
+        let mut tracker_off = AudioRoutingTracker::default();
+        assert_eq!(
+            tracker_off.on_wireless_state_observed(WirelessState::Disconnected, Some(tws)),
+            RoutingAction::TeardownVirtualSinksOnly
         );
 
         // Actual power-on transition (Disconnected -> Connected) claims audio for Arctis
-        let mut tracker2 = AudioRoutingTracker::default();
         assert_eq!(
-            tracker2.on_wireless_state_observed(WirelessState::Disconnected, Some(tws)),
-            RoutingAction::None
-        );
-        assert_eq!(
-            tracker2.on_wireless_state_observed(WirelessState::Connected, Some(tws)),
+            tracker_off.on_wireless_state_observed(WirelessState::Connected, Some(tws)),
             RoutingAction::ClaimForArctis
         );
-        assert_eq!(tracker2.last_external_sink.as_deref(), Some(tws));
+        assert_eq!(tracker_off.last_external_sink.as_deref(), Some(tws));
     }
 
     #[test]
     fn test_routing_tracker_releases_on_power_off_only_when_arctis_is_default() {
-        // When Arctis_Game is default, Disconnected releases to fallback
+        // When Arctis_Game is default, Disconnected restores fallback and tears down virtual sinks
         let mut tracker = AudioRoutingTracker::default();
         assert_eq!(
             tracker.on_wireless_state_observed(WirelessState::Connected, Some("Arctis_Game")),
-            RoutingAction::None
+            RoutingAction::EnsureVirtualSinksOnly
         );
         assert_eq!(
             tracker.on_wireless_state_observed(WirelessState::Disconnected, Some("Arctis_Game")),
-            RoutingAction::ReleaseFromArctis
+            RoutingAction::ReleaseAndTeardownArctis {
+                restore_default: true
+            }
         );
 
-        // When TWS is already default, Disconnected does not touch routing
+        // When TWS is already default, Disconnected tears down virtual sinks without changing default
         let mut tracker_tws = AudioRoutingTracker::default();
         let tws = "bluez_output.C0_DA_5E_CF_7A_59.1";
         assert_eq!(
             tracker_tws.on_wireless_state_observed(WirelessState::Connected, Some(tws)),
-            RoutingAction::None
+            RoutingAction::EnsureVirtualSinksOnly
         );
         assert_eq!(
             tracker_tws.on_wireless_state_observed(WirelessState::Disconnected, Some(tws)),
-            RoutingAction::None
+            RoutingAction::ReleaseAndTeardownArctis {
+                restore_default: false
+            }
         );
     }
 }

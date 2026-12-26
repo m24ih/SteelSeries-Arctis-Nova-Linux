@@ -196,6 +196,50 @@ pub(crate) fn destroy_virtual_sinks() {
     destroy_virtual_sink(CHAT_SINK_NAME);
 }
 
+/// Returns `true` if both `Arctis_Game` and `Arctis_Chat` virtual sinks currently exist in PipeWire.
+pub(crate) fn virtual_sinks_exist() -> bool {
+    let Ok(sinks) = list_sinks() else {
+        return false;
+    };
+    let has_game = sinks
+        .iter()
+        .any(|s| s.name.eq_ignore_ascii_case(GAME_SINK_NAME));
+    let has_chat = sinks
+        .iter()
+        .any(|s| s.name.eq_ignore_ascii_case(CHAT_SINK_NAME));
+    has_game && has_chat
+}
+
+/// Returns `true` if either `Arctis_Game` or `Arctis_Chat` virtual sink currently exists in PipeWire.
+pub(crate) fn any_virtual_sink_exists() -> bool {
+    let Ok(sinks) = list_sinks() else {
+        return false;
+    };
+    sinks.iter().any(|s| is_arctis_virtual_sink_name(&s.name))
+}
+
+/// Polls PipeWire every 50ms until the virtual sinks reach `expected_present` or `timeout` elapses.
+pub(crate) fn wait_for_virtual_sinks_state(
+    expected_present: bool,
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let ready = if expected_present {
+            virtual_sinks_exist()
+        } else {
+            !any_virtual_sink_exists()
+        };
+        if ready {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Returns `true` if `pw-link` stderr indicates the link already exists.
 pub(crate) fn is_link_exists_stderr(stderr: &str) -> bool {
     stderr.to_ascii_lowercase().contains("exists")
@@ -293,6 +337,49 @@ pub(crate) fn move_inputs_from_sink_to(source_sink: &str, target_sink: &str) -> 
     let mut moved = 0usize;
     for stream in streams {
         if stream.sink_name == source_sink && move_sink_input(stream.index, target_sink).is_ok() {
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
+/// Selects newly appeared stream IDs that landed on an Arctis sink while an external sink is default.
+/// Already-observed stream IDs are NOT returned so manual user overrides in KDE/pavucontrol are respected.
+pub(crate) fn select_new_arctis_streams_to_yield(
+    streams: &[SinkInputInfo],
+    external_default_sink: &str,
+    observed_stream_ids: &mut HashSet<u32>,
+) -> Vec<u32> {
+    let active_ids: HashSet<u32> = streams.iter().map(|s| s.index).collect();
+    observed_stream_ids.retain(|id| active_ids.contains(id));
+
+    let trimmed = external_default_sink.trim();
+    if trimmed.is_empty() || trimmed == FALLBACK_AUTO_NULL || is_arctis_sink_name(trimmed) {
+        observed_stream_ids.extend(active_ids);
+        return Vec::new();
+    }
+
+    let mut to_yield = Vec::new();
+    for stream in streams {
+        let is_new = observed_stream_ids.insert(stream.index);
+        if is_new && is_arctis_sink_name(&stream.sink_name) && stream.sink_name != trimmed {
+            to_yield.push(stream.index);
+        }
+    }
+    to_yield
+}
+
+/// Moves newly appeared `Arctis_*` streams (e.g. from WirePlumber `stream-properties`) to `external_default_sink`.
+pub(crate) fn yield_new_arctis_streams_to(
+    external_default_sink: &str,
+    observed_stream_ids: &mut HashSet<u32>,
+) -> Result<usize> {
+    let streams = list_sink_inputs()?;
+    let to_yield =
+        select_new_arctis_streams_to_yield(&streams, external_default_sink, observed_stream_ids);
+    let mut moved = 0usize;
+    for id in to_yield {
+        if move_sink_input(id, external_default_sink).is_ok() {
             moved += 1;
         }
     }
@@ -885,5 +972,74 @@ Sink Input #1993
 
         // Non-Arctis target rules remain allowed regardless of default sink
         assert!(should_apply_routing_rule_for_default("bluez_output.C0_DA_5E_CF_7A_59.1", tws));
+    }
+
+    #[test]
+    fn test_select_new_arctis_streams_to_yield_moves_new_and_respects_manual_override() {
+        let tws = "bluez_output.C0_DA_5E_CF_7A_59.1";
+        let mk_stream = |index: u32, sink_name: &str, app_key: &str| SinkInputInfo {
+            index,
+            sink_index: 0,
+            sink_name: sink_name.to_string(),
+            app_name: app_key.to_string(),
+            app_binary: app_key.to_string(),
+            app_key: app_key.to_string(),
+            media_name: "Playback".to_string(),
+            media_title: String::new(),
+            icon_name: String::new(),
+            corked: false,
+        };
+
+        let mut observed = HashSet::new();
+
+        // Poll 1: #100 (Vivaldi) landed on Arctis_Game, #101 (Antigravity) is on TWS -> only #100 yields
+        let poll1 = vec![
+            mk_stream(100, "Arctis_Game", "vivaldi-bin"),
+            mk_stream(101, tws, "antigravity-app"),
+        ];
+        assert_eq!(
+            select_new_arctis_streams_to_yield(&poll1, tws, &mut observed),
+            vec![100]
+        );
+
+        // Poll 2: User manually moved #100 and #101 to Arctis_Game -> neither yields (no fighting user)
+        let poll2 = vec![
+            mk_stream(100, "Arctis_Game", "vivaldi-bin"),
+            mk_stream(101, "Arctis_Game", "antigravity-app"),
+        ];
+        assert_eq!(
+            select_new_arctis_streams_to_yield(&poll2, tws, &mut observed),
+            Vec::<u32>::new()
+        );
+
+        // Poll 3: New Vivaldi tab #102 spawns on Arctis_Game -> #102 yields
+        let poll3 = vec![
+            mk_stream(100, "Arctis_Game", "vivaldi-bin"),
+            mk_stream(101, "Arctis_Game", "antigravity-app"),
+            mk_stream(102, "Arctis_Game", "vivaldi-bin"),
+        ];
+        assert_eq!(
+            select_new_arctis_streams_to_yield(&poll3, tws, &mut observed),
+            vec![102]
+        );
+
+        // Poll 4: #100 closed, then later #100 is reused by a new stream -> pruned then caught again
+        let poll4 = vec![
+            mk_stream(101, "Arctis_Game", "antigravity-app"),
+            mk_stream(102, tws, "vivaldi-bin"),
+        ];
+        assert_eq!(
+            select_new_arctis_streams_to_yield(&poll4, tws, &mut observed),
+            Vec::<u32>::new()
+        );
+        let poll5 = vec![
+            mk_stream(100, "Arctis_Game", "vivaldi-bin"),
+            mk_stream(101, "Arctis_Game", "antigravity-app"),
+            mk_stream(102, tws, "vivaldi-bin"),
+        ];
+        assert_eq!(
+            select_new_arctis_streams_to_yield(&poll5, tws, &mut observed),
+            vec![100]
+        );
     }
 }
