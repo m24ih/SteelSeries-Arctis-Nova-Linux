@@ -5,6 +5,69 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::{Command, Stdio};
 
 const STEREO_CHANNELS: [&str; 2] = ["FL", "FR"];
+const FALLBACK_AUTO_NULL: &str = "auto_null";
+
+/// Returns `true` if `sink_name` is one of our virtual sinks (`Arctis_Game` or `Arctis_Chat`).
+pub(crate) fn is_arctis_virtual_sink_name(sink_name: &str) -> bool {
+    sink_name.eq_ignore_ascii_case(GAME_SINK_NAME)
+        || sink_name.eq_ignore_ascii_case(CHAT_SINK_NAME)
+}
+
+/// Returns `true` if `sink_name` is a physical Arctis Nova 7 hardware sink.
+pub(crate) fn is_physical_arctis_sink_name(sink_name: &str) -> bool {
+    if is_arctis_virtual_sink_name(sink_name) {
+        return false;
+    }
+    let lower = sink_name.to_ascii_lowercase();
+    lower.contains("arctis") && (lower.contains("7") || lower.contains("nova"))
+}
+
+/// Returns `true` if `sink_name` is either a virtual or physical Arctis Nova 7 sink.
+pub(crate) fn is_arctis_sink_name(sink_name: &str) -> bool {
+    is_arctis_virtual_sink_name(sink_name) || is_physical_arctis_sink_name(sink_name)
+}
+
+/// Chooses the best non-Arctis fallback sink when releasing audio control.
+///
+/// Priority:
+/// 1. Connected Bluetooth (`bluez_output.*`), preferring `RUNNING` or `IDLE`.
+/// 2. `preferred_original` if it is non-empty, non-Arctis, not `auto_null`, and present.
+/// 3. First non-Arctis, non-`auto_null` `alsa_output.` sink, or any other non-Arctis sink.
+pub(crate) fn choose_fallback_sink(
+    sinks: &[AudioSinkInfo],
+    preferred_original: &str,
+) -> Option<String> {
+    if let Some(bt) = sinks.iter().find(|s| {
+        s.name.starts_with("bluez_output.")
+            && (s.state.eq_ignore_ascii_case("RUNNING") || s.state.eq_ignore_ascii_case("IDLE"))
+    }) {
+        return Some(bt.name.clone());
+    }
+    if let Some(bt) = sinks.iter().find(|s| s.name.starts_with("bluez_output.")) {
+        return Some(bt.name.clone());
+    }
+
+    if !preferred_original.is_empty()
+        && !is_arctis_sink_name(preferred_original)
+        && preferred_original != FALLBACK_AUTO_NULL
+        && sinks.iter().any(|s| s.name == preferred_original)
+    {
+        return Some(preferred_original.to_string());
+    }
+
+    if let Some(alsa) = sinks.iter().find(|s| {
+        !is_arctis_sink_name(&s.name)
+            && s.name != FALLBACK_AUTO_NULL
+            && s.name.starts_with("alsa_output.")
+    }) {
+        return Some(alsa.name.clone());
+    }
+
+    sinks
+        .iter()
+        .find(|s| !is_arctis_sink_name(&s.name) && s.name != FALLBACK_AUTO_NULL)
+        .map(|s| s.name.clone())
+}
 
 /// Queries PulseAudio/PipeWire for the current default sink name.
 pub(crate) fn get_default_sink() -> Result<String> {
@@ -205,6 +268,35 @@ pub(crate) fn move_all_inputs_to(sink_name: &str) -> Result<()> {
             .status();
     }
     Ok(())
+}
+
+/// Moves active streams currently attached to any Arctis sink (virtual or physical) to `target_sink`.
+pub(crate) fn move_inputs_from_arctis_to(target_sink: &str) -> Result<usize> {
+    let streams = list_sink_inputs()?;
+    let mut moved = 0usize;
+    for stream in streams {
+        if is_arctis_sink_name(&stream.sink_name) && stream.sink_name != target_sink {
+            if move_sink_input(stream.index, target_sink).is_ok() {
+                moved += 1;
+            }
+        }
+    }
+    Ok(moved)
+}
+
+/// Moves active streams currently attached to `source_sink` to `target_sink`.
+pub(crate) fn move_inputs_from_sink_to(source_sink: &str, target_sink: &str) -> Result<usize> {
+    if source_sink == target_sink {
+        return Ok(0);
+    }
+    let streams = list_sink_inputs()?;
+    let mut moved = 0usize;
+    for stream in streams {
+        if stream.sink_name == source_sink && move_sink_input(stream.index, target_sink).is_ok() {
+            moved += 1;
+        }
+    }
+    Ok(moved)
 }
 
 /// Metadata for an available PipeWire/PulseAudio output sink.
@@ -472,14 +564,33 @@ pub(crate) fn move_app_streams(app_key: &str, sink_name: &str) -> Result<usize> 
     Ok(moved)
 }
 
+/// Returns `true` if a routing rule targeting `target_sink` should be applied given `default_sink`.
+/// Rules targeting an Arctis sink are gated so they do not hijack streams when an external sink
+/// (such as Bluetooth TWS or internal speakers) is the active system default.
+pub(crate) fn should_apply_routing_rule_for_default(
+    target_sink: &str,
+    default_sink: Option<&str>,
+) -> bool {
+    if is_arctis_sink_name(target_sink) {
+        default_sink.map(is_arctis_sink_name).unwrap_or(false)
+    } else {
+        true
+    }
+}
+
 /// Applies saved `app_routing` rules to newly discovered streams without fighting manual per-stream overrides.
 pub(crate) fn apply_saved_routing_rules(
     rules: &BTreeMap<String, String>,
     auto_routed_seen: &mut HashMap<u32, String>,
+    default_sink: Option<&str>,
 ) -> usize {
     if rules.is_empty() {
         auto_routed_seen.clear();
         return 0;
+    }
+
+    if !default_sink.map(is_arctis_sink_name).unwrap_or(false) {
+        auto_routed_seen.retain(|_, v| !is_arctis_sink_name(v));
     }
 
     let Ok(sinks) = list_sinks() else {
@@ -513,6 +624,9 @@ pub(crate) fn apply_saved_routing_rules(
         let Some(target_sink) = target_sink else {
             continue;
         };
+        if !should_apply_routing_rule_for_default(target_sink, default_sink) {
+            continue;
+        }
         if !available_sinks.contains(target_sink) {
             continue;
         }
@@ -682,5 +796,94 @@ Sink Input #1993
         assert_eq!(streams[0].app_binary, "electron");
         assert_eq!(streams[0].app_name, "vesktop");
         assert_eq!(streams[0].app_key, "vesktop");
+    }
+
+    #[test]
+    fn test_arctis_sink_name_classification() {
+        assert!(is_arctis_virtual_sink_name("Arctis_Game"));
+        assert!(is_arctis_virtual_sink_name("Arctis_Chat"));
+        assert!(!is_physical_arctis_sink_name("Arctis_Game"));
+        assert!(is_arctis_sink_name("Arctis_Game"));
+
+        let physical = "alsa_output.usb-SteelSeries_Arctis_Nova_7-00.analog-stereo";
+        assert!(!is_arctis_virtual_sink_name(physical));
+        assert!(is_physical_arctis_sink_name(physical));
+        assert!(is_arctis_sink_name(physical));
+
+        let tws = "bluez_output.C0_DA_5E_CF_7A_59.1";
+        let speaker = "alsa_output.pci-0000_05_00.6.HiFi__Speaker__sink";
+        assert!(!is_arctis_sink_name(tws));
+        assert!(!is_arctis_sink_name(speaker));
+        assert!(!is_arctis_sink_name("auto_null"));
+    }
+
+    #[test]
+    fn test_choose_fallback_sink_prefers_bluetooth_then_preferred_then_speaker() {
+        let speaker = AudioSinkInfo {
+            index: 57,
+            name: "alsa_output.pci-0000_05_00.6.HiFi__Speaker__sink".to_string(),
+            description: "Speaker".to_string(),
+            state: "SUSPENDED".to_string(),
+        };
+        let arctis_phys = AudioSinkInfo {
+            index: 60,
+            name: "alsa_output.usb-SteelSeries_Arctis_Nova_7-00.analog-stereo".to_string(),
+            description: "Arctis Nova 7".to_string(),
+            state: "RUNNING".to_string(),
+        };
+        let arctis_game = AudioSinkInfo {
+            index: 79,
+            name: "Arctis_Game".to_string(),
+            description: "Arctis Nova 7 Game".to_string(),
+            state: "RUNNING".to_string(),
+        };
+        let tws = AudioSinkInfo {
+            index: 163241,
+            name: "bluez_output.C0_DA_5E_CF_7A_59.1".to_string(),
+            description: "FreeBuds Pro 5".to_string(),
+            state: "RUNNING".to_string(),
+        };
+
+        // 1. Bluetooth TWS connected -> always preferred
+        let sinks_with_bt = vec![speaker.clone(), arctis_phys.clone(), arctis_game.clone(), tws.clone()];
+        assert_eq!(
+            choose_fallback_sink(&sinks_with_bt, &speaker.name),
+            Some(tws.name.clone())
+        );
+
+        // 2. No BT, preferred_original is non-Arctis -> picks preferred_original
+        let sinks_no_bt = vec![speaker.clone(), arctis_phys.clone(), arctis_game.clone()];
+        assert_eq!(
+            choose_fallback_sink(&sinks_no_bt, &speaker.name),
+            Some(speaker.name.clone())
+        );
+
+        // 3. No BT, preferred_original is Arctis_Game -> skips it and picks Speaker
+        assert_eq!(
+            choose_fallback_sink(&sinks_no_bt, &arctis_game.name),
+            Some(speaker.name.clone())
+        );
+    }
+
+    #[test]
+    fn test_should_apply_routing_rule_for_default() {
+        let tws = Some("bluez_output.C0_DA_5E_CF_7A_59.1");
+        let speaker = Some("alsa_output.pci-0000_05_00.6.HiFi__Speaker__sink");
+        let arctis_game = Some("Arctis_Game");
+        let arctis_chat = Some("Arctis_Chat");
+        let arctis_phys = Some("alsa_output.usb-SteelSeries_Arctis_Nova_7-00.analog-stereo");
+
+        assert!(!should_apply_routing_rule_for_default("Arctis_Game", tws));
+        assert!(!should_apply_routing_rule_for_default("Arctis_Chat", tws));
+        assert!(!should_apply_routing_rule_for_default("Arctis_Game", speaker));
+        assert!(!should_apply_routing_rule_for_default("Arctis_Game", None));
+
+        assert!(should_apply_routing_rule_for_default("Arctis_Game", arctis_game));
+        assert!(should_apply_routing_rule_for_default("Arctis_Chat", arctis_game));
+        assert!(should_apply_routing_rule_for_default("Arctis_Game", arctis_chat));
+        assert!(should_apply_routing_rule_for_default("Arctis_Game", arctis_phys));
+
+        // Non-Arctis target rules remain allowed regardless of default sink
+        assert!(should_apply_routing_rule_for_default("bluez_output.C0_DA_5E_CF_7A_59.1", tws));
     }
 }
